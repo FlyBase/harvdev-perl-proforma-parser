@@ -128,6 +128,106 @@ my $doc = new XML::DOM::Document();
 my $db  = '';
 my $doi = 'http://dx.doi.org/';
 
+# Single-valued pub_dbxref fields (DB-1075): a publication may have at most one
+# current accession in each of these dbs, so replacing requires !c.
+my %single_valued_pub_dbxref = map { $_ => 1 } qw( P11d P26 P28 );
+# Per-run effective current values (arrayref) and whether existing Chado rows
+# were already deleted by an earlier !c in this run. validate() uses its own
+# pending map so process(validate=>1) does not collide with process() state.
+my %pending_single_pub_dbxref          = ();
+my %cleared_single_pub_dbxref          = ();
+my %validate_pending_single_pub_dbxref = ();
+
+sub _query_pub_dbxrefs {
+    my ( $dbh, $fbrf, $db_name, $current_only ) = @_;
+    my @accs         = ();
+    my $current_sql  = $current_only ? " AND pub_dbxref.is_current = 't'" : '';
+    my $sth          = $dbh->prepare(
+        "SELECT dbxref.accession
+           FROM pub_dbxref, dbxref, db, pub
+          WHERE pub_dbxref.dbxref_id = dbxref.dbxref_id
+            AND dbxref.db_id = db.db_id
+            AND pub.pub_id = pub_dbxref.pub_id$current_sql
+            AND pub.uniquename = ?
+            AND db.name = ?
+          ORDER BY pub_dbxref.pub_dbxref_id"
+    ) or croak "DBI prepare failed in _query_pub_dbxrefs: " . ( $dbh->errstr || 'unknown error' );
+    $sth->execute( $fbrf, $db_name )
+      or croak "DBI execute failed in _query_pub_dbxrefs: " . ( $sth->errstr || $dbh->errstr || 'unknown error' );
+    while ( my ($acc) = $sth->fetchrow_array ) {
+        push( @accs, $acc );
+    }
+    if ( $sth->err ) {
+        my $err = $sth->errstr || $sth->err;
+        $sth->finish;
+        croak "DBI fetch failed in _query_pub_dbxrefs: $err";
+    }
+    $sth->finish;
+    return @accs;
+}
+
+sub _get_current_pub_dbxrefs {
+    my ( $dbh, $fbrf, $db_name ) = @_;
+    return _query_pub_dbxrefs( $dbh, $fbrf, $db_name, 1 );
+}
+
+sub _get_all_pub_dbxrefs {
+    my ( $dbh, $fbrf, $db_name ) = @_;
+    return _query_pub_dbxrefs( $dbh, $fbrf, $db_name, 0 );
+}
+
+sub _effective_current_pub_dbxrefs {
+    my ( $dbh, $fbrf, $db_name, $pending_ref ) = @_;
+    $pending_ref ||= \%pending_single_pub_dbxref;
+    if ( exists $pending_ref->{$fbrf}{$db_name} ) {
+        return @{ $pending_ref->{$fbrf}{$db_name} };
+    }
+    return _get_current_pub_dbxrefs( $dbh, $fbrf, $db_name );
+}
+
+sub _parse_pub_dbxref_items {
+    my ($raw) = @_;
+    return () unless defined($raw) && $raw ne '';
+    return grep { $_ ne '' } map {
+        my $v = $_;
+        $v =~ s/^\s+//;
+        $v =~ s/\s+$//;
+        $v;
+    } split( /\n/, $raw );
+}
+
+sub _check_single_valued_pub_dbxref {
+    my ( $dbh, $unique, $f, $is_bang_c, $items_ref, $pending_ref, $exit_on_bad_p28 ) = @_;
+    my @items   = @$items_ref;
+    my $db_name = $ti_fpr_type{$f};
+
+    if ( @items > 1 ) {
+        print STDERR "ERROR: $unique $f ($db_name) allows only 1 value, got "
+          . scalar(@items) . "\n";
+        return 0;
+    }
+    if ( $f eq 'P28' && @items == 1 ) {
+        if ( $items[0] !~ /^PMC\d+$/ ) {
+            print STDERR "ERROR: PMCID must be 1 entry and begin with PMC followed by 7? digits\n";
+            exit(0) if $exit_on_bad_p28;
+            return 0;
+        }
+    }
+    if ( !$is_bang_c && @items == 1 && defined($unique) && $unique ne '' ) {
+        my $item = $items[0];
+        my @existing =
+          _effective_current_pub_dbxrefs( $dbh, $unique, $db_name, $pending_ref );
+        if ( @existing && !( @existing == 1 && $existing[0] eq $item ) ) {
+            print STDERR
+              "ERROR: $unique already has $db_name '"
+              . join( ', ', @existing )
+              . "' in chado; use !c $f to replace with '$item'\n";
+            return 0;
+        }
+    }
+    return 1;
+}
+
 sub new {
     my $pkg  = shift;
     my $self = {@_};
@@ -577,11 +677,41 @@ sub process {
                 }
 	      }
             }
-            if ( exists( $ph{"$f.upd"} ) && $ph{"$f.upd"} eq 'c' ) {
+            my $is_bang_c = exists( $ph{"$f.upd"} ) && $ph{"$f.upd"} eq 'c';
+            my @items     = _parse_pub_dbxref_items( $ph{$f} );
+
+            if ( $single_valued_pub_dbxref{$f} ) {
+                print STDERR "DEBUG: PMCID  = $ph{$f}\n"
+                  if $f eq 'P28' && @items == 1;
+                next
+                  unless _check_single_valued_pub_dbxref( $self->{db}, $unique,
+                    $f, $is_bang_c, \@items, \%pending_single_pub_dbxref, 1 );
+            }
+
+            if ($is_bang_c) {
              print STDERR "Action Items: !c log, $unique $f\n";
-                my @result =
-                  get_dbxref_for_pub_dbxref( $self->{db}, $unique,
-                    $ti_fpr_type{$f} );
+                my @result = ();
+                if ( $single_valued_pub_dbxref{$f}
+                    && $cleared_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } )
+                {
+                    @result = @{ $pending_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } || [] };
+                }
+                else {
+                    @result =
+                      $single_valued_pub_dbxref{$f}
+                      ? _get_all_pub_dbxrefs( $self->{db}, $unique,
+                        $ti_fpr_type{$f} )
+                      : get_dbxref_for_pub_dbxref( $self->{db}, $unique,
+                        $ti_fpr_type{$f} );
+                    if ( $single_valued_pub_dbxref{$f}
+                        && exists $pending_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } )
+                    {
+                        for my $pending_acc ( @{ $pending_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } } ) {
+                            push( @result, $pending_acc )
+                              unless grep { $_ eq $pending_acc } @result;
+                        }
+                    }
+                }
 
                 foreach my $item (@result) {
                     my $pub_dbxref = create_ch_pub_dbxref(
@@ -598,36 +728,14 @@ sub process {
                     $out .= dom_toString($pub_dbxref);
                     $pub_dbxref->dispose();
                 }
+                if ( $single_valued_pub_dbxref{$f} ) {
+                    $cleared_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } = 1;
+                    $pending_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } = [];
+                }
             }
-            if ( defined($ph{$f}) && $ph{$f} ne '' ) {
-	      if($f eq 'P28'){
-		my $item =  $ph{$f};
-		print STDERR "DEBUG: PMCID  = $ph{$f}\n";
-		if($item !~ /^PMC\d+$/){
-		  print STDERR "ERROR: PMCID must be 1 entry and begin with PMC followed by 7? digits\n";
-		  exit(0);
-		}
-		else{
-		  my $f_cvterm = create_ch_pub_dbxref(
-			doc       => $doc,
-			pub_id    => $unique,
-                        dbxref_id => create_ch_dbxref(
-                            doc       => $doc,
-                            db        => $ti_fpr_type{$f},
-                            accession => $item,
-                            no_lookup => 1
-                        )
-                    );
-		  $out .= dom_toString($f_cvterm);
-		  $f_cvterm->dispose();
-		}
-	      }
-	      else{
-                my @items = split( /\n/, $ph{$f} );
+            if (@items) {
                 foreach my $item (@items) {
-                    $item =~ s/^\s+//;
-                    $item =~ s/\s+$//;
-                    my $f_cvterm = create_ch_pub_dbxref(
+                    my %pdbx_args = (
                         doc       => $doc,
                         pub_id    => $unique,
                         dbxref_id => create_ch_dbxref(
@@ -637,11 +745,17 @@ sub process {
                             no_lookup => 1
                         )
                     );
+                    if ( $single_valued_pub_dbxref{$f} ) {
+                        $pdbx_args{is_current} = 'true';
+                    }
+                    my $f_cvterm = create_ch_pub_dbxref(%pdbx_args);
 
                     $out .= dom_toString($f_cvterm);
                     $f_cvterm->dispose();
+                    if ( $single_valued_pub_dbxref{$f} ) {
+                        $pending_single_pub_dbxref{$unique}{ $ti_fpr_type{$f} } = [$item];
+                    }
                 }
-	      }
             }
         }
         elsif ( $f eq 'P2' ) {
@@ -862,7 +976,7 @@ uniquename(FBrf....)
 
 sub validate {
     my $self   = shift;
-    my $tihash = {@_};
+    my $tihash = ( @_ == 1 && ref( $_[0] ) eq 'HASH' ) ? $_[0] : {@_};
     my %tival  = %$tihash;
 
     print STDERR "Validating Pub ", $tival{pub}, " ....\n";
@@ -900,6 +1014,40 @@ sub validate {
     }
     if(!defined($tival{cur}) || !defined($curator{ $tival{cur} })){
         print STDERR "ERROR: undefined curator\n"; 
+    }
+
+    my $unique = '';
+    if ( defined( $tival{P22} ) && $tival{P22} ne '' && $tival{P22} ne 'new' ) {
+        if ( $tival{P22} =~ /^\d+$/ ) {
+            my $zeros = '0' x ( 7 - length( $tival{P22} ) );
+            $unique = 'FBrf' . $zeros . $tival{P22};
+        }
+        else {
+            $unique = $tival{P22};
+        }
+    }
+    for my $f ( sort keys %single_valued_pub_dbxref ) {
+        next unless exists( $tival{$f} ) || exists( $tival{"$f.upd"} );
+        my @items     = _parse_pub_dbxref_items( $tival{$f} );
+        my $is_bang_c = exists( $tival{"$f.upd"} ) && $tival{"$f.upd"} eq 'c';
+        if (
+            _check_single_valued_pub_dbxref(
+                $self->{db}, $unique, $f, $is_bang_c, \@items,
+                \%validate_pending_single_pub_dbxref
+            )
+            && $unique ne ''
+          )
+        {
+            my $db_name = $ti_fpr_type{$f};
+            if ($is_bang_c) {
+                $validate_pending_single_pub_dbxref{$unique}{$db_name} =
+                  @items ? [ $items[0] ] : [];
+            }
+            elsif ( @items == 1 ) {
+                $validate_pending_single_pub_dbxref{$unique}{$db_name} =
+                  [ $items[0] ];
+            }
+        }
     }
 }
 
