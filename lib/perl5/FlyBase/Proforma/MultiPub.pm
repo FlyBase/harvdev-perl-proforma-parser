@@ -291,8 +291,7 @@ sub process {
                         subject_id => $unique,
                         is_object  => 't',
                         rtype      => $ti_fpr_type{$f},
-                        uniquename => $ta->{object_id},
-                        rank       => $ta->{rank}
+                        uniquename => $ta->{object_id}
                     );
                     $pr_obj->setAttribute( 'op', 'delete' );
                     $out .= dom_toString($pr_obj);
@@ -537,15 +536,15 @@ sub get_unique_key_for_pr {
     my $cvterm = shift;
     my @ranks  = ();
 
-    my $statement = "select rank, pub1.uniquename from pub_relationship
+    my $statement = "select pub1.uniquename from pub_relationship
 	pr, pub pub1, pub pub2, cvterm
 	where pub1.pub_id=pr.object_id and pub2.pub_id=pr.subject_id and
 	pub2.uniquename='$fbrf' and cvterm.cvterm_id=pr.type_id and
 	cvterm.name='$cvterm'";
     my $pr_nmm = $dbh->prepare($statement);
     $pr_nmm->execute;
-    while ( my ( $rank, $obj ) = $pr_nmm->fetchrow_array ) {
-        my %tmp = ( rank => $rank, object_id => $obj );
+    while ( my ($obj) = $pr_nmm->fetchrow_array ) {
+        my %tmp = ( object_id => $obj );
         push( @ranks, \%tmp );
     }
     return @ranks;
